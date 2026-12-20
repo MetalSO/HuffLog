@@ -47,7 +47,7 @@ cd HuffLog
 rustup toolchain install 1.100.1 --profile minimal
 rustc --version
 cargo --version
-cargo test
+cargo test --locked
 cargo build --release
 cargo run --release -- --help
 ```
@@ -115,6 +115,8 @@ cargo run --release -- verify demo/status.log demo/status.hlog
 
 **再次运行**时请换一个新目录或新输出文件名。HuffLog 要求输出目录已存在，且 `-o` 和 `--dot` 指定的文件尚不存在。
 
+如果原文已移走，可运行 `cargo run --release -- test demo/status.hlog` 检查归档。该命令会读取整个压缩包，成功时退出码为 0，检测到损坏或读取失败时退出码为 1。仍保留原文时，可用 `verify` 进一步逐字节核对。
+
 ### 处理自己的日志
 
 假设项目根目录已有 `audit.log`，可直接运行以下命令。路径含空格时请用双引号包住整个路径。
@@ -138,6 +140,7 @@ cargo run --release -- decompress audit.hlog -o restored.log
 | `compress INPUT -o OUTPUT [--threads N]` | 压缩原始文件 |
 | `decompress ARCHIVE -o OUTPUT` | 将压缩包还原到新文件 |
 | `decode INPUT BITS` | 用原始样本建树，译码手动输入的 01 串 |
+| `test ARCHIVE` | 无需原文，完整解码并检查树、填充位、长度及 CRC32，不生成文件 |
 | `verify INPUT ARCHIVE` | 将原文件与压缩包还原内容逐字节比较 |
 
 `analyze` 可组合使用以下选项。

@@ -13,6 +13,7 @@ const HELP: &str = "HuffLog | 静态哈夫曼日志压缩
   compress INPUT -o OUTPUT [--threads 1..32]
   decompress ARCHIVE -o OUTPUT
   decode INPUT BITS
+  test ARCHIVE
   verify INPUT ARCHIVE
 输出路径须为新文件。decode 使用原日志的频率表。";
 fn check(ok: bool, msg: &str) -> io::Result<()> {
@@ -22,8 +23,13 @@ fn check(ok: bool, msg: &str) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::InvalidData, msg.to_owned()))
     }
 }
+fn open(path: &str) -> io::Result<File> {
+    File::open(path).map_err(|e| io::Error::new(e.kind(), format!("无法打开 {path}：{e}")))
+}
+
 fn output(path: &str, write: impl FnOnce(BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
-    let file = File::create_new(path)?;
+    let file = File::create_new(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("无法创建 {path}：{e}")))?;
     let result = write(BufWriter::new(file));
     if result.is_err() {
         let _ = remove_file(path);
@@ -105,7 +111,13 @@ impl Write for Compare {
     }
 }
 fn run() -> io::Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let args = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| io::Error::other("参数必须是有效的 Unicode 文本"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let a: Vec<_> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         [] | ["--help" | "-h"] => println!("{HELP}"),
@@ -126,14 +138,14 @@ fn run() -> io::Result<()> {
                         compare = true;
                         flags = rest
                     }
-                    ["--dot", file, rest @ ..] => {
+                    ["--dot", file, rest @ ..] if dot.is_none() && !file.starts_with("--") => {
                         dot = Some(file);
                         flags = rest
                     }
                     _ => return Err(io::Error::other(HELP)),
                 }
             }
-            let m = scan(&mut File::open(src)?, steps)?;
+            let m = scan(&mut open(src)?, steps)?;
             report(&m, compare)?;
             if show {
                 tree::draw(m.root.as_ref(), io::stdout().lock(), false)?
@@ -151,8 +163,11 @@ fn run() -> io::Result<()> {
                 ["--threads", j] => j.parse().unwrap_or(0),
                 _ => return Err(io::Error::other(HELP)),
             };
-            check((1..=32).contains(&jobs), "线程数应在 1 至 32 之间")?;
-            let mut r = File::open(src)?;
+            check(
+                (1..=codec::MAX_THREADS).contains(&jobs),
+                "线程数应在 1 至 32 之间",
+            )?;
+            let mut r = open(src)?;
             let m = scan(&mut r, false)?;
             output(dest, |w| codec::compress(&mut r, w, &m, jobs))?;
             println!(
@@ -162,21 +177,22 @@ fn run() -> io::Result<()> {
             );
         }
         ["decompress", src, "-o", dest] => {
-            let r = BufReader::new(File::open(src)?);
+            let r = BufReader::new(open(src)?);
             output(dest, |w| codec::decompress(r, w))?;
             println!("已还原，CRC32 校验通过");
         }
+        ["test", archive] => {
+            codec::decompress(BufReader::new(open(archive)?), io::sink())?;
+            println!("归档结构、长度及 CRC32 校验通过");
+        }
         ["verify", src, archive] => {
-            let mut cmp = Compare(BufReader::new(File::open(src)?));
-            codec::decompress(
-                BufReader::new(File::open(archive)?),
-                BufWriter::new(&mut cmp),
-            )?;
+            let mut cmp = Compare(BufReader::new(open(src)?));
+            codec::decompress(BufReader::new(open(archive)?), &mut cmp)?;
             check(cmp.0.read(&mut [0])? == 0, "原文更长")?;
             println!("逐字节一致");
         }
         ["decode", src, bits] => {
-            let m = scan(&mut File::open(src)?, false)?;
+            let m = scan(&mut open(src)?, false)?;
             io::stdout().write_all(&codec::decode(m.root.as_ref(), bits)?)?;
         }
         _ => return Err(io::Error::other(HELP)),

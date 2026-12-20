@@ -75,17 +75,43 @@ pub fn scan(r: &mut impl Read, steps: bool) -> io::Result<Model> {
     })
 }
 
-fn encode(data: &[u8], table: &Codes, b: &mut Bits<impl Write>) -> io::Result<()> {
-    for &c in data {
-        let code = &table[c as usize];
-        check(!code.is_empty(), "源文件已改变")?;
-        for &bit in code {
-            b.put(bit, 1)?
-        }
-    }
-    Ok(())
+// 常见短码只需一次写入。长码仍按原始位串写入，避免截断。
+struct Encoder<'a> {
+    short: [(u8, u8); 256],
+    codes: &'a Codes,
 }
 
+impl<'a> Encoder<'a> {
+    fn new(codes: &'a Codes) -> Self {
+        let short = std::array::from_fn(|i| {
+            let code = &codes[i];
+            if code.len() > 8 {
+                return (0, 0);
+            }
+            let value = code.iter().fold(0, |v, bit| (v << 1) | bit);
+            (value, code.len() as u8)
+        });
+        Self { short, codes }
+    }
+
+    fn encode(&self, data: &[u8], out: &mut Bits<impl Write>) -> io::Result<()> {
+        for &c in data {
+            let (value, width) = self.short[c as usize];
+            if width != 0 {
+                out.put(value, width)?;
+            } else {
+                let code = &self.codes[c as usize];
+                check(!code.is_empty(), "源文件已改变")?;
+                for &bit in code {
+                    out.put(bit, 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const MAX_THREADS: usize = 32;
 pub const BLOCK: usize = 256 * 1024;
 pub fn compress(
     r: &mut (impl Read + Seek),
@@ -93,7 +119,9 @@ pub fn compress(
     m: &Model,
     jobs: usize,
 ) -> io::Result<()> {
+    check((1..=MAX_THREADS).contains(&jobs), "线程数应在 1 至 32 之间")?;
     r.rewind()?;
+    let encoder = &Encoder::new(&m.table);
     let mut w = w;
     m.header.write(&mut w, &m.tree)?;
     let mut writer = Bits::new(w);
@@ -109,7 +137,7 @@ pub fn compress(
             crc = update(crc, c)
         }
         if n <= BLOCK {
-            encode(batch, &m.table, &mut writer)?;
+            encoder.encode(batch, &mut writer)?;
             continue;
         }
         // 每批最多 jobs 块，按提交顺序取回结果，不写入块间填充。
@@ -120,7 +148,7 @@ pub fn compress(
                     s,
                     move || -> io::Result<_> {
                         let mut b = Bits::new(Vec::with_capacity(chunk.len()));
-                        encode(chunk, &m.table, &mut b)?;
+                        encoder.encode(chunk, &mut b)?;
                         let len = b.len;
                         Ok((b.finish()?, len))
                     },
@@ -174,6 +202,8 @@ pub fn decompress(mut r: impl Read, mut w: impl Write) -> io::Result<()> {
     let mut input = Reader::new(r);
     let mut crc = !0;
     let mut size = 0;
+    let mut buf = [0; 8192];
+    let mut used = 0;
     if let Some(root) = tree.as_ref() {
         let mut cur = root;
         for _ in 0..h.bits {
@@ -181,12 +211,18 @@ pub fn decompress(mut r: impl Read, mut w: impl Write) -> io::Result<()> {
                 size += 1;
                 check(size <= h.size, "译码长度超限")?;
                 crc = update(crc, c);
-                w.write_all(&[c])?;
+                buf[used] = c;
+                used += 1;
+                if used == buf.len() {
+                    w.write_all(&buf)?;
+                    used = 0;
+                }
             }
         }
         check(std::ptr::eq(cur, root), "编码不完整")?;
     }
     input.end()?;
     check(size == h.size && !crc == h.crc, "长度或 CRC32 校验失败")?;
+    w.write_all(&buf[..used])?;
     w.flush()
 }

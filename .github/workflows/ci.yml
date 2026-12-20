@@ -1,0 +1,33 @@
+name: HuffLog
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Check CLI round trip
+        shell: bash
+        run: |
+          printf '200\n200\n404\n' > input.log
+          cargo run --locked --release -- compress input.log -o status.hlog
+          cargo run --locked --release -- test status.hlog
+          cargo run --locked --release -- decompress status.hlog -o restored.log
+          cargo run --locked --release -- verify input.log status.hlog
+          cmp input.log restored.log
+          printf 'x' >> status.hlog
+          if cargo run --locked --release -- test status.hlog; then
+            exit 1
+          fi
